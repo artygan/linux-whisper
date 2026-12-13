@@ -23,11 +23,16 @@ First run downloads the Whisper model (~150MB for base.en). No test suite or lin
 ./install.sh   # Installs system deps, sets up permissions, creates venv, enables systemd services
 ```
 
-This handles: system packages (ydotool, portaudio, ffmpeg), `input` group membership, udev rules for `/dev/uinput`, ydotoold service, Python venv with pip deps, and the whisper-dictate systemd user service.
+This handles (Arch via `pacman`, Debian/Ubuntu via `apt`, auto-detected from `/etc/os-release`): system packages (ydotool, portaudio, ffmpeg), `input` group membership, udev rules for `/dev/uinput`, ydotoold service, Python venv with pip deps, and the whisper-dictate systemd user service.
 
 ## Architecture
 
-**Single-file application** (`whisper_dictate.py`, ~586 lines) running as a systemd user daemon to keep the Whisper model warm in memory.
+**Main process** (`whisper_dictate.py`, ~1250 lines) running as a systemd user daemon to keep the Whisper model warm in memory. Two GTK/D-Bus helpers run as child processes and talk to it over newline-delimited JSON on stdin/stdout (protocol in each file's docstring):
+
+- `overlay.py` — floating status pill (recording / processing / done / error)
+- `tray.py` — KDE StatusNotifierItem tray icon with a menu (pause, record, overlay, sound, open config, quit)
+
+Logs go to stdout and `~/.local/state/linux-whisper/whisper-dictate.log` (module-level `print` is overridden to log). A lock file in `$XDG_RUNTIME_DIR` allows only one instance.
 
 ### Core Pipeline
 
@@ -40,24 +45,29 @@ This handles: system packages (ydotool, portaudio, ffmpeg), `input` group member
 
 - **evdev for hotkeys**: Only method that detects key-release on Wayland (needed for push-to-talk). Requires `input` group.
 - **ydotool for typing**: Only text injection method that works on GNOME Wayland. Falls back to wl-copy/xclip + paste.
-- **Hybrid toggle + VAD**: Hotkey press starts recording, VAD auto-stops when silence detected (0.6s post-speech silence).
-- **Thread safety**: `threading.Lock` prevents concurrent recording; separate `is_recording`/`is_processing` states with 120s safety timeout.
+- **Non-ASCII text goes through the clipboard**: `ydotool type` silently drops non-ASCII (e.g. Cyrillic), so `type_text` pastes it instead. Modifiers are released before typing so a still-held Ctrl doesn't turn letters into shortcuts.
+- **Session model**: hotkey press starts a session (`is_recording` + `is_processing`); the `record()` loop calls `recorder.text()` once per phrase and continues only while the user is still talking. VAD ends a phrase after `post_speech_silence_duration`; a watchdog cuts phrases longer than `max_segment_seconds`. A second hotkey press stops (transcribes) or cancels (no speech yet). `threading.Lock` guards the state.
+- **RealtimeSTT re-arms itself**: in 1.0.x every `text()` turns on `continuous_listening`, so the recorder starts new recordings on any sound — including right after a manual stop. `_drop_unrequested_recording()` discards such a recording at session end, and the `_on_recording_start/stop` callbacks ignore recordings outside a session. This touches RealtimeSTT internals, hence the exact version pin in `requirements.txt`; re-check `core/lifecycle.py` before bumping it.
+- **Microphone off between sessions**: `set_microphone(False)` after each session so VAD can't trigger in the background. With `input_device_index` set, audio is captured directly via PyAudio and fed only while a session is active.
+- **All keyboards + hotplug**: every evdev device with letter keys is read (ydotool's virtual device excluded). `run_hotkey_listener` polls `/dev/input` every 30s for added/removed devices; a read error on unplug rescans immediately.
 
 ### Code Structure in whisper_dictate.py
 
-- **Lines 23-32**: ALSA/JACK error suppression (noisy PortAudio warnings)
-- **Lines 34-59**: Config loading from `config.json`
-- **Lines 61-149**: Input method detection and text typing (ydotool/xdotool/wtype/clipboard)
-- **Lines 151-190**: Audio feedback (`play_sound`) and desktop notifications (`notify`)
-- **Lines 194-271**: `AudioHealthMonitor` — background daemon checking microphone connectivity
-- **Lines 275-371**: `WhisperDictation` — main class managing recording state and transcription
-- **Lines 372-540**: Hotkey listener — evdev device discovery, hotkey parsing, main event loop (300ms debounce)
-- **Lines 542-585**: `main()` entry point
+Sections are marked `# ============ <Name> ============`; navigate by them, not line numbers.
+
+- **Logging / Configuration**: rotating log, `DEFAULT_CONFIG` merged with `config.json`
+- **Input Simulation**: `detect_input_method`, `type_text`, clipboard fallback
+- **Sound Feedback / Desktop Notifications**: `play_sound`, `notify`
+- **Visual Overlay / KDE System Tray**: `OverlayClient`, `TrayClient` — subprocess wrappers for `overlay.py` / `tray.py`
+- **Audio Health Monitor**: `AudioHealthMonitor` — background microphone connectivity check
+- **Main Recorder**: `WhisperDictation` — RealtimeSTT setup, `toggle_recording`, session loop, watchdog
+- **Hotkey Listener (evdev)**: hotkey parsing, `find_keyboard_devices`, `run_hotkey_listener` (300ms debounce, hotplug)
+- **Single-Instance Lock / Main**: `main()` wires recorder, overlay, tray and the listener
 
 ## Configuration
 
-`config.json` supports: `hotkey` (e.g. `"<ctrl>+space"`), `model` (tiny.en/base.en/small.en/medium.en/large-v3), `language`, `input_method` (auto/ydotool/xdotool/wtype/clipboard), `sound_feedback`.
+`config.json` keys (defaults in `DEFAULT_CONFIG`): `hotkey` (e.g. `"<ctrl>+space"`, `"ctrl+space"`, modifier-only `"rctrl"`), `model` (tiny.en/base.en/small.en/medium.en/large-v3), `language`, `input_method` (auto/ydotool/xdotool/wtype/clipboard), `sound_feedback`, `input_device_index`, `input_gain`, `device` (cpu/cuda), `compute_type`, `overlay`, `overlay_position`, `silero_sensitivity`, `silero_deactivity_detection`, `webrtc_sensitivity`, `post_speech_silence_duration`, `max_segment_seconds`, `log_max_mb`, `log_backup_count`. `continuous_mode` is in the defaults but unused.
 
 ## Dependencies
 
-Python (in `requirements.txt`): `RealtimeSTT>=0.3.0`, `evdev>=1.6.0`. System: ydotool, portaudio19-dev, ffmpeg, wl-clipboard (Wayland).
+Python (in `requirements.txt`): `RealtimeSTT[faster-whisper]==1.0.4` (pinned, see above), `evdev`, `onnxruntime`, `packaging`, `silero-vad`. System: ydotool, portaudio, ffmpeg, wl-clipboard (Wayland) or xdotool/xclip (X11); PyGObject + Cairo for overlay/tray.

@@ -10,6 +10,7 @@ Default hotkey: Ctrl+Space (toggle recording)
 Requires: input group membership for hotkey detection and text injection.
 """
 
+import shutil
 import subprocess
 import threading
 import sys
@@ -18,18 +19,14 @@ import json
 import select
 import time
 import ctypes
+import fcntl
+import signal
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-# Suppress noisy ALSA/JACK error messages from PortAudio during device enumeration.
-# These are harmless warnings about unavailable sound servers (e.g. JACK not running).
-try:
-    _asound = ctypes.cdll.LoadLibrary("libasound.so.2")
-    _ALSA_ERR_HANDLER = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_int,
-                                          ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p)
-    _alsa_noop = _ALSA_ERR_HANDLER(lambda *_: None)
-    _asound.snd_lib_error_set_handler(_alsa_noop)
-except Exception:
-    pass
+# Suppress noisy multiprocessing.resource_tracker semaphore warnings on fast exit
+os.environ.setdefault("PYTHONWARNINGS", "ignore::UserWarning:multiprocessing.resource_tracker")
 
 # ============ Configuration ============
 
@@ -43,6 +40,17 @@ DEFAULT_CONFIG = {
     "continuous_mode": False,
     "input_device_index": None,   # PyAudio device index, or null for default
     "input_gain": 1.0,            # Software gain multiplier on captured audio (clamped to int16)
+    "device": "cpu",              # cpu, cuda
+    "compute_type": "int8",       # int8, float16, int8_float16, float32
+    "overlay": True,              # Show floating macOS-style status pill
+    "overlay_position": "bottom", # bottom, top
+    "silero_sensitivity": 0.4,
+    "silero_deactivity_detection": True,
+    "webrtc_sensitivity": 3,
+    "post_speech_silence_duration": 0.6,
+    "max_segment_seconds": 30,    # split long utterances into chunks (like Claude)
+    "log_max_mb": 2,              # max total size of rotated log files in MB
+    "log_backup_count": 1,        # number of rotated backup files to keep
 }
 
 def load_config():
@@ -59,6 +67,62 @@ def save_default_config():
         print(f"Created config file: {CONFIG_PATH}")
 
 config = load_config()
+
+# ============ Logging (CLI + rotating file) ============
+
+LOG_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "linux-whisper"
+LOG_PATH = LOG_DIR / "whisper-dictate.log"
+
+def _setup_logging(cfg):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("whisper_dictate")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    fmt = logging.Formatter("%(asctime)s.%(msecs)03d %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+    max_mb = max(0.1, float(cfg.get("log_max_mb", DEFAULT_CONFIG["log_max_mb"])))
+    backup_count = max(0, int(cfg.get("log_backup_count", DEFAULT_CONFIG["log_backup_count"])))
+    max_bytes = max(1024, int(max_mb * 1024 * 1024) // (backup_count + 1))
+
+    # Remove excess rotated backups left over from a higher backup_count setting
+    prefix = f"{LOG_PATH.name}."
+    for old_log in LOG_DIR.glob(f"{prefix}*"):
+        suffix = old_log.name[len(prefix):]
+        if suffix.isdigit() and int(suffix) > backup_count:
+            try:
+                old_log.unlink()
+            except OSError:
+                pass
+
+    file_handler = RotatingFileHandler(
+        LOG_PATH, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+    )
+    file_handler.setFormatter(fmt)
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(fmt)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    return logger
+
+_logger = _setup_logging(config)
+
+def print(*args, **kwargs):  # noqa: A001
+    sep = kwargs.get("sep", " ")
+    msg = sep.join(str(a) for a in args)
+    _logger.info(msg)
+
+# Suppress noisy ALSA/JACK error messages from PortAudio during device enumeration.
+# These are harmless warnings about unavailable sound servers (e.g. JACK not running).
+try:
+    _asound = ctypes.cdll.LoadLibrary("libasound.so.2")
+    _ALSA_ERR_HANDLER = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_int,
+                                          ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p)
+    _alsa_noop = _ALSA_ERR_HANDLER(lambda *_: None)
+    _asound.snd_lib_error_set_handler(_alsa_noop)
+except Exception:
+    pass
 
 # ============ Input Simulation ============
 
@@ -80,7 +144,7 @@ def detect_input_method():
     return None
 
 def _has_cmd(cmd):
-    return subprocess.run(["which", cmd], capture_output=True).returncode == 0
+    return shutil.which(cmd) is not None
 
 _MODIFIER_KEYCODES = (29, 97, 42, 54, 56, 100, 125, 126)  # L/R ctrl, shift, alt, meta
 
@@ -114,6 +178,7 @@ def type_text(text, method=None):
         _release_modifiers_ydotool()
 
     if method == "clipboard":
+        print(f"[TYPE] Typing {len(text)} chars via clipboard")
         return _type_via_clipboard(text)
 
     if not method:
@@ -123,20 +188,30 @@ def type_text(text, method=None):
 
     try:
         if method == "xdotool":
+            print(f"[TYPE] Typing {len(text)} chars via xdotool")
             subprocess.run(
                 ["xdotool", "type", "--clearmodifiers", "--", text],
                 check=True, timeout=10
             )
         elif method == "ydotool":
+            # ydotool type only maps ASCII (US-QWERTY) keycodes and silently
+            # drops non-ASCII characters (e.g. Cyrillic). Use clipboard paste
+            # automatically for any non-ASCII text.
+            if not text.isascii():
+                print(f"[TYPE] Non-ASCII text ({len(text)} chars), using clipboard paste")
+                return _type_via_clipboard(text)
+            print(f"[TYPE] Typing {len(text)} chars via ydotool")
             subprocess.run(
                 ["ydotool", "type", "--", text],
                 check=True, timeout=10
             )
         elif method == "wtype":
+            print(f"[TYPE] Typing {len(text)} chars via wtype")
             subprocess.run(
                 ["wtype", "--", text],
                 check=True, timeout=10
             )
+        print("[TYPE] Text injected successfully")
         return True
 
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as e:
@@ -212,6 +287,179 @@ def notify(summary, body="", urgency="normal"):
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
         print(f"[NOTIFY] {summary}" + (f" - {body}" if body else ""))
+
+# ============ Visual Overlay ============
+
+class OverlayClient:
+    """Manages the floating GTK3 pill overlay subprocess (overlay.py).
+
+    Runs overlay.py with system python3 (which has PyGObject/GTK3) so it
+    doesn't require GUI packages inside the venv and never blocks audio threads.
+    """
+
+    def __init__(self, enabled=True, position="bottom"):
+        self.enabled = enabled
+        self.position = position
+        self._proc = None
+        self._lock = threading.Lock()
+        if self.enabled:
+            self._start()
+
+    def _find_python(self):
+        # Prefer system python3 which has gi (PyGObject) + cairo
+        for candidate in ("/usr/bin/python3", shutil.which("python3"), sys.executable):
+            if candidate and os.path.exists(candidate):
+                return candidate
+        return sys.executable
+
+    def _start(self):
+        script = Path(__file__).parent / "overlay.py"
+        if not script.exists():
+            self.enabled = False
+            return
+        env = os.environ.copy()
+        env.setdefault("GDK_BACKEND", "x11")
+        try:
+            self._proc = subprocess.Popen(
+                [self._find_python(), str(script), "--position", self.position],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+                bufsize=1,
+            )
+            print(f"[INIT] Visual overlay started ({self.position})")
+        except Exception as e:
+            print(f"[WARN] Could not start visual overlay: {e}")
+            self._proc = None
+            self.enabled = False
+
+    def set_state(self, state, text=None, value=None):
+        if not self.enabled:
+            return
+        payload = {"state": state}
+        if text is not None:
+            payload["text"] = text
+        if value is not None:
+            payload["value"] = value
+        line = json.dumps(payload) + "\n"
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            try:
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                self._proc = None
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        if self.enabled and (self._proc is None or self._proc.poll() is not None):
+            self._start()
+        elif not self.enabled:
+            self.stop()
+
+    def stop(self):
+        with self._lock:
+            if self._proc is not None:
+                try:
+                    self._proc.stdin.close()
+                    self._proc.terminate()
+                    self._proc.wait(timeout=2)
+                except Exception:
+                    pass
+                self._proc = None
+
+# ============ KDE System Tray ============
+
+class TrayClient:
+    """Manages the KDE StatusNotifierItem tray subprocess (tray.py)."""
+
+    def __init__(self, on_action=None):
+        self._on_action = on_action
+        self._proc = None
+        self._lock = threading.Lock()
+        self._state = {
+            "state": "loading",
+            "enabled": True,
+            "hotkey": config.get("hotkey", "ctrl+space"),
+            "model": config.get("model", ""),
+            "overlay": config.get("overlay", True),
+            "sound": config.get("sound_feedback", True),
+        }
+        self._start()
+
+    def _find_python(self):
+        for candidate in ("/usr/bin/python3", shutil.which("python3"), sys.executable):
+            if candidate and os.path.exists(candidate):
+                return candidate
+        return sys.executable
+
+    def _start(self):
+        script = Path(__file__).parent / "tray.py"
+        if not script.exists():
+            return
+        try:
+            self._proc = subprocess.Popen(
+                [self._find_python(), str(script)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            threading.Thread(target=self._read_actions, daemon=True, name="TrayReader").start()
+            self._send(self._state)
+            print("[INIT] KDE tray icon started")
+        except Exception as e:
+            print(f"[WARN] Could not start tray icon: {e}")
+            self._proc = None
+
+    def _read_actions(self):
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                    action = msg.get("action")
+                    if action and self._on_action:
+                        self._on_action(action)
+                except json.JSONDecodeError:
+                    continue
+        except Exception:
+            pass
+
+    def _send(self, payload):
+        line = json.dumps(payload) + "\n"
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            try:
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                self._proc = None
+
+    def update(self, **kwargs):
+        self._state.update(kwargs)
+        self._send(self._state)
+
+    def stop(self):
+        with self._lock:
+            if self._proc is not None:
+                try:
+                    self._proc.stdin.close()
+                    self._proc.terminate()
+                    self._proc.wait(timeout=2)
+                except Exception:
+                    pass
+                self._proc = None
 
 # ============ Audio Health Monitor ============
 
@@ -297,8 +545,11 @@ class AudioHealthMonitor:
 # ============ Main Recorder ============
 
 class WhisperDictation:
-    def __init__(self):
+    def __init__(self, overlay=None, tray=None):
+        self.overlay = overlay
+        self.tray = tray
         self.recorder = None
+        self.enabled = True
         self.is_recording = False
         self.is_processing = False
         self.lock = threading.Lock()
@@ -313,6 +564,25 @@ class WhisperDictation:
         # automatic volume reduction of music/video playback.
         os.environ.setdefault("PULSE_PROP_media.role", "music")
 
+        # When using CUDA, ensure pip-installed nvidia-cublas-cu12 libs are
+        # discoverable by both the current process (ctypes) and any spawned
+        # RealtimeSTT worker processes (LD_LIBRARY_PATH).
+        if config["device"] == "cuda":
+            for p in sys.path:
+                cublas_dir = Path(p) / "nvidia" / "cublas" / "lib"
+                if cublas_dir.is_dir():
+                    cur = os.environ.get("LD_LIBRARY_PATH", "")
+                    if str(cublas_dir) not in cur.split(":"):
+                        os.environ["LD_LIBRARY_PATH"] = (
+                            f"{cublas_dir}:{cur}" if cur else str(cublas_dir)
+                        )
+                    for lib in sorted(cublas_dir.glob("libcublas*.so.12")):
+                        try:
+                            ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                        except OSError:
+                            pass
+                    break
+
         from RealtimeSTT import AudioToTextRecorder
 
         self._custom_audio_thread = None
@@ -322,23 +592,40 @@ class WhisperDictation:
         recorder_kwargs = dict(
             model=config["model"],
             language=config["language"],
-            device="cpu",
-            compute_type="int8",
+            device=config["device"],
+            compute_type=config["compute_type"],
             spinner=False,
+            no_log_file=True,
             sample_rate=16000,
-            silero_sensitivity=0.4,
-            webrtc_sensitivity=2,
-            post_speech_silence_duration=0.6,
+            silero_sensitivity=config.get("silero_sensitivity", 0.4),
+            silero_deactivity_detection=config.get("silero_deactivity_detection", True),
+            webrtc_sensitivity=config.get("webrtc_sensitivity", 3),
+            post_speech_silence_duration=config.get("post_speech_silence_duration", 0.6),
             min_length_of_recording=0.5,
             min_gap_between_recordings=0,
             enable_realtime_transcription=False,
             on_recording_start=self._on_recording_start,
             on_recording_stop=self._on_recording_stop,
+            on_vad_start=lambda: print("[VAD] Speech detected"),
+            on_vad_stop=lambda: print("[VAD] Silence detected"),
         )
+        print(
+            f"[INIT] Config: model={config['model']} lang={config['language']} "
+            f"device={config['device']}({config['compute_type']}) "
+            f"silero={recorder_kwargs['silero_sensitivity']} "
+            f"silero_deact={recorder_kwargs['silero_deactivity_detection']} "
+            f"webrtc={recorder_kwargs['webrtc_sensitivity']} "
+            f"silence={recorder_kwargs['post_speech_silence_duration']}s"
+        )
+        print(f"[INIT] Log file: {LOG_PATH}")
         if use_custom_capture:
             recorder_kwargs["use_microphone"] = False
             print(f"[INIT] Using direct audio capture from device index: {device_idx}")
         self.recorder = AudioToTextRecorder(**recorder_kwargs)
+        if not use_custom_capture:
+            # Keep microphone muted between hotkey presses so RealtimeSTT
+            # does not auto-trigger VAD/recording in the background.
+            self.recorder.set_microphone(False)
 
         if use_custom_capture:
             self._start_custom_audio_capture(device_idx)
@@ -396,7 +683,8 @@ class WhisperDictation:
                     if gain != 1.0:
                         amplified = samples.astype(np.int32) * gain
                         samples = np.clip(amplified, -32768, 32767).astype(np.int16)
-                    self.recorder.feed_audio(samples, original_sample_rate=native_rate)
+                    if self.is_recording:
+                        self.recorder.feed_audio(samples, original_sample_rate=native_rate)
                 except Exception as e:
                     print(f"[WARN] Audio capture error: {e}")
                     time.sleep(0.1)
@@ -404,74 +692,229 @@ class WhisperDictation:
         self._custom_audio_thread = threading.Thread(target=capture_loop, daemon=True)
         self._custom_audio_thread.start()
 
+    def _sync_tray_idle(self):
+        if self.tray:
+            self.tray.update(
+                state="idle" if self.enabled else "paused",
+                enabled=self.enabled,
+            )
+
+    def set_enabled(self, enabled):
+        with self.lock:
+            self.enabled = bool(enabled)
+            was_recording = self.is_recording
+            if not self.enabled and was_recording:
+                self.is_recording = False
+                threading.Thread(target=self.recorder.abort, daemon=True).start()
+                if self.overlay:
+                    self.overlay.set_state("hidden")
+        print(f"[STATE] Dictation {'activated' if self.enabled else 'paused'}")
+        self._sync_tray_idle()
+
+    def toggle_enabled(self):
+        self.set_enabled(not self.enabled)
+
+    def shutdown(self):
+        """Cleanly stop RealtimeSTT recorder and any multiprocessing children."""
+        import multiprocessing
+
+        if self.recorder is not None:
+            t = threading.Thread(target=self._safe_recorder_shutdown, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+
+        for child in multiprocessing.active_children():
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        for child in multiprocessing.active_children():
+            try:
+                child.join(timeout=0.5)
+                if child.is_alive():
+                    child.kill()
+            except Exception:
+                pass
+
+    def _safe_recorder_shutdown(self):
+        try:
+            self.recorder.shutdown()
+        except Exception:
+            pass
+
+    def _drop_unrequested_recording(self):
+        """RealtimeSTT 1.x re-arms VAD after every text() (continuous_listening), so after
+        a session it may be recording on its own; drop that audio so it neither shows as
+        "recording" nor leaks into the next dictation. Call with self.lock held."""
+        r = self.recorder
+        r.continuous_listening = False
+        r.start_recording_on_voice_activity = False
+        if r.is_recording:
+            r.recording_start_time = 0  # bypass stop()'s min_length_of_recording guard
+            r.stop()
+        while r.has_pending_recordings():
+            r.recorded_audio_queue.get_nowait()
+
     def _on_recording_start(self):
+        if not (self.is_recording and self.is_processing):
+            print("[REC] Ignoring recording RealtimeSTT started on its own")
+            return
         print("[REC] Recording...")
+        if self.overlay:
+            self.overlay.set_state("recording")
+        if self.tray:
+            self.tray.update(state="recording", enabled=self.enabled)
 
     def _on_recording_stop(self):
+        # NOTE: do not touch self.is_recording here. This callback fires after
+        # EVERY utterance/segment (including force-cut ones); the session-level
+        # flag is owned by the record() loop so it can continue listening.
+        if not self.is_processing:
+            return  # recording outside a session (see _drop_unrequested_recording)
         print("[REC] Processing...")
+        if self.overlay:
+            self.overlay.set_state("processing")
+        if self.tray:
+            self.tray.update(state="processing", enabled=self.enabled)
 
-    def _process_text(self, text):
+    def _process_text(self, text, session_active=False):
         """Called when transcription is complete."""
         try:
             if text and text.strip():
                 print(f"[TEXT] {text}")
                 type_text(text + " ")
+                if self.overlay:
+                    self.overlay.set_state("done" if not session_active else "recording", text=text.strip())
+            else:
+                if self.overlay:
+                    self.overlay.set_state("hidden" if not session_active else "recording")
         finally:
-            # Always reset state, even if type_text raises an unexpected exception
-            with self.lock:
-                self.is_processing = False
+            if not session_active:
+                # Only reset state when the whole session ends; otherwise the
+                # watchdog must keep running to cut further segments.
+                with self.lock:
+                    self.is_processing = False
+                self._sync_tray_idle()
 
     def _is_stuck(self):
         """Check if processing has been stuck too long (safety net)."""
         if self.is_processing and self._processing_deadline > 0:
             if time.time() > self._processing_deadline:
-                print("[WARN] Processing timed out, resetting state...")
-                self.is_processing = False
-                self.is_recording = False
-                self._processing_deadline = 0
+                self._cut_segment("max_segment_seconds")
                 return True
         return False
 
+    def _cut_segment(self, reason):
+        """Claude-style segment cut: force-stop the current recording so the
+        session loop picks up the cut audio for transcription, while RealtimeSTT
+        immediately resumes VAD listening into a fresh buffer."""
+        max_seg = float(config.get("max_segment_seconds", 30))
+        try:
+            if getattr(self.recorder, "is_recording", False):
+                print(f"[REC] Segment limit reached ({reason}), cutting & transcribing...")
+                threading.Thread(target=self.recorder.stop, daemon=True).start()
+            else:
+                print(f"[REC] No speech in segment ({reason}), restarting listener...")
+                threading.Thread(target=self.recorder.abort, daemon=True).start()
+        except Exception as e:
+            print(f"[WARN] Segment cut failed: {e}")
+        # Arm the next segment window while the session stays active
+        self._processing_deadline = time.time() + max_seg
+
     def _watchdog_loop(self):
-        """Background loop that auto-resets stuck state without waiting for a keypress."""
+        """Background loop that cuts long utterances into segments and
+        auto-resets stuck state without waiting for a keypress."""
         while True:
-            time.sleep(5)
+            time.sleep(1)
             with self.lock:
                 self._is_stuck()
 
     def toggle_recording(self):
         """Toggle recording on/off."""
         with self.lock:
+            if not self.enabled:
+                return
             self._is_stuck()
+
+            if self.is_recording:
+                if getattr(self.recorder, "is_recording", False):
+                    print("[REC] Stopping recording manually...")
+                    self.is_recording = False
+                    threading.Thread(target=self.recorder.stop, daemon=True).start()
+                else:
+                    print("[REC] Cancelling recording (no speech detected yet)...")
+                    self.is_recording = False
+                    threading.Thread(target=self.recorder.abort, daemon=True).start()
+                    self._sync_tray_idle()
+                return
 
             if self.is_processing:
                 print("[BUSY] Still processing previous recording...")
                 return
 
-            if not self.is_recording:
-                self.is_recording = True
-                self.is_processing = True
-                self._processing_deadline = time.time() + 30  # 30s safety timeout
+            self.is_recording = True
+            self.is_processing = True
+            self._processing_deadline = time.time() + float(config.get("max_segment_seconds", 30))
 
-                play_sound("start")
+            play_sound("start")
+            if self.overlay:
+                self.overlay.set_state("recording")
+            if self.tray:
+                self.tray.update(state="recording", enabled=self.enabled)
 
-                def record():
-                    try:
+            def record():
+                """Main session loop: each iteration waits for one utterance
+                (or a force-cut segment) and transcribes it. After a result the
+                loop continues only if the user is still talking (Claude-style);
+                otherwise the session ends and the microphone is turned off."""
+                try:
+                    self.recorder.clear_audio_queue()
+                    if config.get("input_device_index") is None:
+                        self.recorder.set_microphone(True)
+                    segment_idx = 0
+                    while True:
+                        t0 = time.time()
+                        print("[REC] Waiting for speech...")
                         text = self.recorder.text()
-                        self._process_text(text)
-                    except Exception as e:
-                        print(f"[ERROR] Recording failed: {e}")
+                        elapsed = time.time() - t0
+                        if text and text.strip():
+                            print(f"[REC] Transcribed in {elapsed:.2f}s")
+                        else:
+                            print(f"[REC] Empty result after {elapsed:.2f}s")
+                        # A non-empty result means the user was speaking; after a
+                        # force-cut (30s) RealtimeSTT keeps listening, so more
+                        # speech may already be buffered -> continue the session.
+                        # self.is_recording: after a manual stop RealtimeSTT may already be
+                        # recording again on its own; that is not the user still talking.
+                        still_talking = (self.is_recording and bool(text and text.strip())
+                                         and getattr(self.recorder, "is_recording", False))
+                        self._process_text(text, session_active=still_talking)
+                        if not self.is_recording or not still_talking:
+                            break
+                        segment_idx += 1
+                        print(f"[REC] Continuing session (segment {segment_idx + 1})...")
+                        # Arm the next segment window
                         with self.lock:
-                            self.is_processing = False
-                    finally:
-                        with self.lock:
-                            self.is_recording = False
-                            self._processing_deadline = 0
-                        play_sound("stop")
+                            self._processing_deadline = time.time() + float(config.get("max_segment_seconds", 30))
+                except Exception as e:
+                    print(f"[ERROR] Recording failed: {e}")
+                    if self.overlay:
+                        self.overlay.set_state("error", text="Recording failed")
+                    with self.lock:
+                        self.is_processing = False
+                    self._sync_tray_idle()
+                finally:
+                    if config.get("input_device_index") is None:
+                        self.recorder.set_microphone(False)
+                    print("[REC] Session ended, microphone off")
+                    with self.lock:  # held so a new session can't start mid-reset
+                        self.is_recording = False
+                        self.is_processing = False
+                        self._processing_deadline = 0
+                        self._drop_unrequested_recording()
+                    play_sound("stop")
 
-                threading.Thread(target=record, daemon=True).start()
-            else:
-                print("[INFO] Recording will stop when you stop speaking...")
+            threading.Thread(target=record, daemon=True).start()
 
 # ============ Hotkey Listener (evdev) ============
 
@@ -549,12 +992,15 @@ def parse_hotkey_evdev(hotkey_str, ecodes):
     return modifiers, trigger
 
 def find_keyboard_devices(evdev, ecodes):
-    """Find all keyboard input devices."""
+    """Find all physical keyboard input devices (excluding ydotool virtual device)."""
     devices = []
     permission_denied = 0
     for path in evdev.list_devices():
         try:
             dev = evdev.InputDevice(path)
+            if "ydotool" in (dev.name or "").lower():
+                dev.close()
+                continue
             caps = dev.capabilities()
             if ecodes.EV_KEY in caps:
                 keys = caps[ecodes.EV_KEY]
@@ -568,7 +1014,7 @@ def find_keyboard_devices(evdev, ecodes):
             continue
     return devices, permission_denied
 
-def run_hotkey_listener(hotkey_str, callback):
+def run_hotkey_listener(hotkey_str, callback, stop_event=None):
     """Block forever, listening for the hotkey combo and calling callback."""
     evdev, ecodes = _init_evdev()
     modifiers, trigger = parse_hotkey_evdev(hotkey_str, ecodes)
@@ -626,36 +1072,44 @@ def run_hotkey_listener(hotkey_str, callback):
 
     pressed_keys = set()
     last_trigger = 0
+    # list_devices() only returns nodes we can open, so a device whose permissions
+    # udev fixes after hotplug shows up as a new path and gets picked up then.
+    known_paths = set(evdev.list_devices())
+    last_check = time.time()
 
-    def rescan_if_stale():
-        """Detect replaced/disappeared keyboards and rescan."""
-        nonlocal keyboards
-        stale = False
+    def devices_changed():
+        """True if an input device was added/removed or a keyboard node was replaced."""
+        if set(evdev.list_devices()) != known_paths:
+            return True
         for dev in keyboards:
             try:
                 if os.stat(dev.path).st_ino != os.fstat(dev.fd).st_ino:
-                    stale = True
-                    break
-            except (OSError, FileNotFoundError):
-                stale = True
-                break
-        if stale:
-            for dev in keyboards:
-                try: dev.close()
-                except Exception: pass
-            new_keyboards, _ = find_keyboard_devices(evdev, ecodes)
-            if new_keyboards:
-                new_names = ', '.join(d.name for d in new_keyboards)
-                print(f"[INIT] Re-listening on: {new_names}")
-                keyboards = new_keyboards
-                pressed_keys.clear()
+                    return True
+            except OSError:
+                return True
+        return False
 
-    while True:
+    def rescan():
+        """Reopen keyboards: start listening to new ones, drop removed ones."""
+        nonlocal keyboards, known_paths
+        for dev in keyboards:
+            try: dev.close()
+            except Exception: pass
+        known_paths = set(evdev.list_devices())
+        keyboards, _ = find_keyboard_devices(evdev, ecodes)
+        pressed_keys.clear()
+        if keyboards:
+            print(f"[INIT] Re-listening on: {', '.join(d.name for d in keyboards)}")
+        else:
+            print("[WARN] No keyboards connected, waiting for one...")
+
+    while not (stop_event and stop_event.is_set()):
         try:
-            r, _, _ = select.select(keyboards, [], [], 1.0)
-            if not r:
-                rescan_if_stale()
-                continue
+            if time.time() - last_check >= 30:  # poll for hotplug even while keys are being typed
+                last_check = time.time()
+                if devices_changed():
+                    rescan()
+            r, _, _ = select.select(keyboards, [], [], 0.5)
             for dev in r:
                 try:
                     for event in dev.read():
@@ -676,19 +1130,81 @@ def run_hotkey_listener(hotkey_str, callback):
                                 now = time.time()
                                 if now - last_trigger > 0.3:  # debounce
                                     last_trigger = now
+                                    print(f"[HOTKEY] Triggered ({hotkey_str})")
                                     callback()
                 except (OSError, IOError):
-                    # Device disconnected, refresh list
+                    # Device disconnected, refresh list (rest of `r` may be closed now)
                     time.sleep(0.5)
-                    keyboards, _ = find_keyboard_devices(evdev, ecodes)
+                    rescan()
+                    break
         except (OSError, IOError, ValueError):
             time.sleep(1)
-            keyboards, _ = find_keyboard_devices(evdev, ecodes)
+            rescan()
+
+# ============ Single-Instance Lock ============
+
+def _acquire_single_instance_lock():
+    """Prevent running multiple instances simultaneously."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    lock_path = Path(runtime_dir) / "linux-whisper.lock"
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file.write(str(os.getpid()))
+        lock_file.flush()
+        return lock_file
+    except BlockingIOError:
+        lock_file.close()
+        return None
 
 # ============ Main ============
 
 def main():
+    lock_file = _acquire_single_instance_lock()
+    if lock_file is None:
+        print("[INFO] Whisper Dictation is already running.")
+        notify("Whisper Dictation", "Already running in the system tray.")
+        sys.exit(0)
+
     save_default_config()
+
+    stop_event = threading.Event()
+    dictation_ref = [None]
+    overlay = None
+    tray = None
+
+    def handle_tray_action(action):
+        d = dictation_ref[0]
+        if action == "toggle_enabled" and d is not None:
+            d.toggle_enabled()
+        elif action == "toggle_recording" and d is not None:
+            d.toggle_recording()
+        elif action == "toggle_overlay" and overlay is not None:
+            new_val = not overlay.enabled
+            config["overlay"] = new_val
+            overlay.set_enabled(new_val)
+            if tray is not None:
+                tray.update(overlay=new_val)
+        elif action == "toggle_sound":
+            new_val = not config.get("sound_feedback", True)
+            config["sound_feedback"] = new_val
+            if tray is not None:
+                tray.update(sound=new_val)
+        elif action == "open_config":
+            subprocess.Popen(
+                ["xdg-open", str(CONFIG_PATH)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif action == "quit":
+            print("\n[EXIT] Quit requested from tray.")
+            stop_event.set()
+
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+
+    # Show tray icon immediately in "loading" state
+    tray = TrayClient(on_action=handle_tray_action)
 
     # Start audio health monitor early (before model load)
     audio_monitor = AudioHealthMonitor()
@@ -698,7 +1214,10 @@ def main():
     method = detect_input_method()
     if not method:
         print("[WARN] No input method found!")
-        print("       Install ydotool: sudo apt install ydotool")
+        if shutil.which("pacman"):
+            print("       Install ydotool: sudo pacman -S ydotool")
+        else:
+            print("       Install ydotool: sudo apt install ydotool")
         print("       Then run: ./install.sh  (to set up permissions)")
         print("       Text will be printed to console instead.")
         notify(
@@ -709,7 +1228,14 @@ def main():
     else:
         print(f"[INIT] Using input method: {method}")
 
-    dictation = WhisperDictation()
+    overlay = OverlayClient(
+        enabled=config.get("overlay", True),
+        position=config.get("overlay_position", "bottom"),
+    )
+
+    dictation = WhisperDictation(overlay=overlay, tray=tray)
+    dictation_ref[0] = dictation
+    tray.update(state="idle", enabled=True)
 
     print(f"\n{'='*50}")
     print(f"  Linux Whisper Dictation")
@@ -717,15 +1243,26 @@ def main():
     print(f"  Model: {config['model']}")
     print(f"{'='*50}")
     print(f"\nPress {config['hotkey']} to start dictating.")
-    print("Press Ctrl+C to exit.\n")
+    print("Press Ctrl+C or use the tray menu to exit.\n")
 
     notify("Whisper Dictate Ready", f"Press {config['hotkey']} to dictate.")
 
     try:
-        run_hotkey_listener(config["hotkey"], dictation.toggle_recording)
+        run_hotkey_listener(config["hotkey"], dictation.toggle_recording, stop_event=stop_event)
     except KeyboardInterrupt:
+        pass
+    finally:
+        if dictation_ref[0] is not None:
+            dictation_ref[0].shutdown()
         audio_monitor.stop()
-        print("\n[EXIT] Goodbye!")
+        overlay.stop()
+        tray.stop()
+        try:
+            lock_file.close()
+        except Exception:
+            pass
+        print("\n[EXIT] Goodbye!", flush=True)
+        os._exit(0)
 
 if __name__ == "__main__":
     main()

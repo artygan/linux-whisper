@@ -1,10 +1,21 @@
 {
-  "hotkey": "rctrl",
-  "model": "small.en",
-  "language": "en",
+  "hotkey": "ctrl+space",
+  "model": "large-v3",
+  "language": "uk",
   "input_method": "auto",
   "sound_feedback": true,
   "continuous_mode": false,
   "input_device_index": null,
-  "input_gain": 1.0
+  "input_gain": 1.0,
+  "device": "cuda",
+  "compute_type": "float16",
+  "overlay": true,
+  "overlay_position": "bottom",
+  "silero_sensitivity": 0.4,
+  "silero_deactivity_detection": true,
+  "webrtc_sensitivity": 3,
+  "post_speech_silence_duration": 0.6,
+  "max_segment_seconds": 30,
+  "log_max_mb": 2,
+  "log_backup_count": 1
 }

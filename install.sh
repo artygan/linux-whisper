@@ -11,37 +11,100 @@ echo "  Linux Whisper Dictation - Installer"
 echo "========================================"
 echo ""
 
+# ---- Detect distribution / package manager ----
+PKG_MGR=""
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    DISTRO_IDS=" ${ID:-} ${ID_LIKE:-} "
+    case "$DISTRO_IDS" in
+        *" arch "*|*" cachyos "*|*" manjaro "*|*" endeavouros "*) PKG_MGR="pacman" ;;
+        *" debian "*|*" ubuntu "*)                                PKG_MGR="apt" ;;
+    esac
+fi
+# Fall back to whichever package manager is present
+if [ -z "$PKG_MGR" ]; then
+    if command -v pacman &> /dev/null; then PKG_MGR="pacman"
+    elif command -v apt &> /dev/null; then PKG_MGR="apt"
+    fi
+fi
+echo "[OK] Package manager: ${PKG_MGR:-unknown}"
+
 # ---- Check Python ----
-if ! command -v python3 &> /dev/null; then
-    echo "[ERROR] Python3 is required but not installed."
+# Override with e.g. PYTHON=python3.13 ./install.sh if the system Python is too new for some wheel
+PYTHON="${PYTHON:-python3}"
+if ! command -v "$PYTHON" &> /dev/null; then
+    if [ "$PKG_MGR" = "pacman" ]; then
+        echo "[ERROR] Python is required: sudo pacman -S python"
+    else
+        echo "[ERROR] Python3 is required but not installed."
+    fi
     exit 1
 fi
-echo "[OK] Python3 found: $(python3 --version)"
+echo "[OK] Python found: $($PYTHON --version)"
 
 # ---- Check/install system dependencies ----
 MISSING_PKGS=()
 
-if ! command -v ydotool &> /dev/null; then
-    MISSING_PKGS+=(ydotool)
-fi
+# pkg_installed <package>: is this package installed via the native package manager?
+pkg_installed() {
+    case "$PKG_MGR" in
+        pacman) pacman -Qq "$1" &> /dev/null ;;
+        apt)    dpkg -s "$1" &> /dev/null ;;
+        *)      return 1 ;;
+    esac
+}
 
-if [ "$XDG_SESSION_TYPE" = "wayland" ]; then
-    if ! command -v wl-copy &> /dev/null; then
-        MISSING_PKGS+=(wl-clipboard)
+# need_pkg <command-or-empty> <package>: queue <package> if the command is missing
+# (or, when no command is given, if the package itself is not installed).
+need_pkg() {
+    local cmd="$1" pkg="$2"
+    if [ -n "$cmd" ]; then
+        command -v "$cmd" &> /dev/null && return 0
+    else
+        pkg_installed "$pkg" && return 0
     fi
-fi
+    MISSING_PKGS+=("$pkg")
+}
 
-if ! dpkg -l | grep -q portaudio19-dev 2>/dev/null; then
-    MISSING_PKGS+=(portaudio19-dev)
-fi
-
-if ! command -v ffmpeg &> /dev/null; then
-    MISSING_PKGS+=(ffmpeg)
-fi
+case "$PKG_MGR" in
+    pacman)
+        need_pkg ydotool ydotool
+        need_pkg ffmpeg ffmpeg
+        need_pkg ""      portaudio                    # headers + lib (PyAudio builds against it)
+        need_pkg paplay  libpulse                     # sound feedback (works with pipewire-pulse)
+        need_pkg notify-send libnotify                # desktop notifications
+        need_pkg ""      sound-theme-freedesktop      # start/stop sound files
+        # PyAudio has no prebuilt Linux wheel, it is compiled during pip install
+        if ! command -v gcc &> /dev/null || ! command -v make &> /dev/null; then
+            MISSING_PKGS+=(base-devel)
+        fi
+        if [ "$XDG_SESSION_TYPE" = "wayland" ]; then
+            need_pkg wl-copy wl-clipboard
+        else
+            need_pkg xdotool xdotool
+            need_pkg xclip xclip
+        fi
+        ;;
+    apt)
+        need_pkg ydotool ydotool
+        if [ "$XDG_SESSION_TYPE" = "wayland" ]; then
+            need_pkg wl-copy wl-clipboard
+        fi
+        need_pkg "" portaudio19-dev
+        need_pkg ffmpeg ffmpeg
+        ;;
+    *)
+        echo "[WARN] Unsupported distribution: install these manually:"
+        echo "       ydotool, portaudio (+headers), ffmpeg, wl-clipboard (Wayland), libnotify, pulseaudio-utils, a C compiler"
+        ;;
+esac
 
 if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
     echo "[SETUP] Installing system packages: ${MISSING_PKGS[*]}"
-    sudo apt install -y "${MISSING_PKGS[@]}"
+    case "$PKG_MGR" in
+        pacman) sudo pacman -S --needed --noconfirm "${MISSING_PKGS[@]}" ;;
+        apt)    sudo apt install -y "${MISSING_PKGS[@]}" ;;
+    esac
     echo ""
 fi
 
@@ -97,13 +160,14 @@ if command -v ydotoold &> /dev/null; then
     mkdir -p "$YDOTOOL_SERVICE_DIR"
 
     if [ ! -f "$YDOTOOL_SERVICE" ]; then
-        cat > "$YDOTOOL_SERVICE" << 'EOF'
+        YDOTOOLD_BIN="$(command -v ydotoold)"
+        cat > "$YDOTOOL_SERVICE" << EOF
 [Unit]
 Description=ydotool daemon (user)
 Documentation=man:ydotoold(8)
 
 [Service]
-ExecStart=/usr/bin/ydotoold
+ExecStart=$YDOTOOLD_BIN
 Restart=on-failure
 RestartSec=3
 
@@ -143,7 +207,7 @@ fi
 # ---- Create Python venv ----
 echo ""
 echo "[SETUP] Creating virtual environment..."
-python3 -m venv venv
+"$PYTHON" -m venv venv
 
 echo "[SETUP] Installing Python dependencies..."
 source venv/bin/activate
