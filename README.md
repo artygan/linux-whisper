@@ -167,7 +167,7 @@ A single modifier works on its own, e.g. `rctrl` (right Ctrl) or `alt`. Supporte
 ## How It Works
 
 1. **Hotkey detection** via `python-evdev` — reads keyboard events at the kernel level (works on X11 and Wayland)
-2. **Audio capture** via RealtimeSTT (pinned to 1.0.4) — records until voice activity stops
+2. **Audio capture** via RealtimeSTT (pinned to 1.2.0) — records until voice activity stops
 3. **Transcription** via faster-whisper — local Whisper model, no cloud
 4. **Text injection** via `ydotool` — types at cursor via uinput (kernel-level, below compositor)
 5. **Clipboard fallback** — if ydotool typing fails, copies to clipboard and pastes with Ctrl+V

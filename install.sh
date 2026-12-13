@@ -212,7 +212,8 @@ echo "[SETUP] Creating virtual environment..."
 echo "[SETUP] Installing Python dependencies..."
 source venv/bin/activate
 pip install --upgrade pip -q
-pip install -r requirements.txt
+# RealtimeSTT 1.2.0 caps Requires-Python at <3.13 (CI matrix only); it runs fine on newer Python
+pip install --ignore-requires-python -r requirements.txt
 
 # ---- Setup whisper-dictate systemd user service ----
 echo ""

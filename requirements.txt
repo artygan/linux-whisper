@@ -1,5 +1,6 @@
 # Pinned: whisper_dictate.py touches RealtimeSTT internals (continuous_listening, recording_start_time); re-test before bumping
-RealtimeSTT[faster-whisper]==1.0.4
+# 1.2.0 declares Requires-Python <3.13 (upstream CI matrix only) but works on 3.14; install.sh passes --ignore-requires-python
+RealtimeSTT[faster-whisper]==1.2.0
 evdev>=1.6.0
 onnxruntime>=1.20.0
 packaging>=23.0
